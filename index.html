@@ -351,28 +351,46 @@
             setTimeout(resizeCanvas, 100);
         });
 
-        // Phân tích tự tương quan chuẩn hóa trong dải 100 Hz - 1500 Hz, tránh bắt nhầm bội chu kỳ 2T, 3T
+        // Phân tích tự tương quan chuẩn hóa trong dải 110 Hz - 1500 Hz, loại bỏ hiện tượng kẹt biên 100,2 Hz khi tín hiệu mới bắt đầu
         function analyzeWaveform(buffer, sampleRate) {
             const SIZE = buffer.length;
-            let sumSq = 0, peak = 0;
-            for (let i = 0; i < SIZE; i++) {
+            const halfSize = SIZE >> 1;
+            let sumSqFirst = 0, sumSqSecond = 0, peak = 0;
+
+            for (let i = 0; i < halfSize; i++) {
                 const val = buffer[i];
                 const absVal = val < 0 ? -val : val;
                 if (absVal > peak) peak = absVal;
-                sumSq += val * val;
+                sumSqFirst += val * val;
             }
-            const rms = Math.sqrt(sumSq / SIZE);
-            if (rms < 0.015) return { freq: -1, clarity: 0, rms, peak };
+            for (let i = halfSize; i < SIZE; i++) {
+                const val = buffer[i];
+                const absVal = val < 0 ? -val : val;
+                if (absVal > peak) peak = absVal;
+                sumSqSecond += val * val;
+            }
 
-            const minLag = Math.max(1, Math.floor(sampleRate / 1500));
-            const maxLag = Math.min(Math.ceil(sampleRate / 95), Math.floor(SIZE / 2));
+            const rmsFirst = Math.sqrt(sumSqFirst / halfSize);
+            const rmsSecond = Math.sqrt(sumSqSecond / (SIZE - halfSize));
+            const rms = Math.sqrt((sumSqFirst + sumSqSecond) / SIZE);
+            const stability = (rmsFirst > 1e-6 && rmsSecond > 1e-6)
+                ? Math.min(rmsFirst / rmsSecond, rmsSecond / rmsFirst)
+                : 0;
+
+            // Yêu cầu tín hiệu đủ mạnh và ổn định đều giữa 2 nửa cửa sổ (tránh vùng chuyển tiếp từ im lặng sang tiếng gõ)
+            if (rms < 0.015 || stability < 0.45) {
+                return { freq: -1, clarity: 0, rms, peak, stability };
+            }
+
+            const minLag = Math.max(2, Math.floor(sampleRate / 1500));
+            const maxLag = Math.min(Math.ceil(sampleRate / 105), halfSize);
             const compareLen = SIZE - maxLag;
 
             let energyZero = 0;
             for (let j = 0; j < compareLen; j++) {
                 energyZero += buffer[j] * buffer[j];
             }
-            if (energyZero <= 1e-9) return { freq: -1, clarity: 0, rms, peak };
+            if (energyZero <= 1e-9) return { freq: -1, clarity: 0, rms, peak, stability };
 
             for (let i = 0; i <= maxLag; i++) {
                 let sum = 0;
@@ -392,7 +410,7 @@
                     maxpos = i;
                 }
             }
-            if (maxpos <= 0 || maxval <= 0) return { freq: -1, clarity: 0, rms, peak };
+            if (maxpos <= 0 || maxval <= 0) return { freq: -1, clarity: 0, rms, peak, stability };
 
             // Chọn đỉnh tuần hoàn cơ bản đầu tiên đạt >= 88% cực đại để không nhận nhầm chu kỳ gấp đôi/gấp ba
             let bestLag = maxpos;
@@ -402,6 +420,11 @@
                     bestLag = i;
                     break;
                 }
+            }
+
+            // Loại bỏ trường hợp chạm sát biên maxLag (gây lỗi kẹt 100-105 Hz)
+            if (bestLag <= minLag + 1 || bestLag >= maxLag - 1) {
+                return { freq: -1, clarity: 0, rms, peak, stability };
             }
 
             // Nội suy parabol quanh đỉnh bestLag
@@ -419,9 +442,9 @@
 
             const freq = sampleRate / refinedLag;
             const clarity = corrValues[bestLag] / energyZero;
-            if (freq < 100 || freq > 1500) return { freq: -1, clarity: 0, rms, peak };
+            if (freq < 110 || freq > 1500) return { freq: -1, clarity: 0, rms, peak, stability };
 
-            return { freq, clarity, rms, peak };
+            return { freq, clarity, rms, peak, stability };
         }
 
         // Tìm điểm đi qua vị trí cân bằng 0 theo chiều dương (sườn lên) gần targetSample nhất để khóa pha tại t = 0
@@ -466,7 +489,7 @@
             return bestIndex !== -1 ? bestIndex : Math.max(minValid, Math.min(maxValid, Math.round(targetSample)));
         }
 
-        // Sau khi thu xong 2 giây, quét toàn bộ dữ liệu 2 giây để chọn vùng sóng sạch nhất và xác định đúng tần số lấy 5 chu kỳ
+        // Sau khi thu xong 2 giây, định vị đúng vùng có năng lượng sóng thực sự (kể cả khi sóng chỉ xuất hiện ở cuối 2 giây) rồi trích 5 chu kỳ
         function extractCleanWindowFromTwoSeconds() {
             if (!recordedData || recordIndex <= 0) return { centerSample: 0, freq: detectedFrequency };
             const bufLen = recordedData.length;
@@ -478,34 +501,63 @@
                 return { centerSample: midSample, freq: detectedFrequency };
             }
 
-            // Bỏ qua khoảng 0,15 giây đầu (thường có tiếng gõ âm thoa) nếu dữ liệu đủ dài
-            const marginStart = availableSamples > sampleRate ? Math.floor(sampleRate * 0.15) : 0;
-            const marginEnd = availableSamples > sampleRate ? Math.floor(sampleRate * 0.05) : 0;
-            const scanStart = startValid + marginStart;
-            const scanEnd = recordIndex - CORR_SIZE - marginEnd;
-            const step = 1024;
+            // Bước 1: Tìm mức biên độ RMS lớn nhất trong toàn bộ 2 giây (không cắt bỏ đoạn cuối)
+            let globalMaxRms = 0;
+            let loudestSample = midSample;
+            const blockStep = 256;
+            for (let pos = startValid; pos + blockStep <= recordIndex; pos += blockStep) {
+                let sq = 0;
+                for (let i = 0; i < blockStep; i++) {
+                    const v = recordedData[(pos + i) % bufLen];
+                    sq += v * v;
+                }
+                const blockRms = Math.sqrt(sq / blockStep);
+                if (blockRms > globalMaxRms) {
+                    globalMaxRms = blockRms;
+                    loudestSample = pos + (blockStep >> 1);
+                }
+            }
+
+            // Bước 2: Quét toàn bộ 2 giây, chỉ xét các cửa sổ mà ngay tại tâm t = 0 có sóng mạnh thực sự (tránh đặt t = 0 vào vùng im lặng)
+            const scanStart = startValid;
+            const scanEnd = recordIndex - CORR_SIZE;
+            const step = 512;
 
             let bestScore = -Infinity;
-            let bestCenter = midSample;
+            let bestCenter = loudestSample;
             let bestFreq = detectedFrequency;
 
             for (let pos = scanStart; pos <= scanEnd; pos += step) {
+                const winCenter = pos + (CORR_SIZE >> 1);
+
+                // Kiểm tra biên độ ngay vùng tâm (±256 mẫu quanh t = 0) phải đạt >= 45% đỉnh lớn nhất trong 2 giây
+                let centerSq = 0;
+                for (let k = -256; k < 256; k++) {
+                    const cv = recordedData[(winCenter + k) % bufLen];
+                    centerSq += cv * cv;
+                }
+                const centerRms = Math.sqrt(centerSq / 512);
+                if (globalMaxRms > 0.015 && centerRms < globalMaxRms * 0.45) continue;
+
                 for (let i = 0; i < CORR_SIZE; i++) {
                     recentCorrBuffer[i] = recordedData[(pos + i) % bufLen];
                 }
                 const res = analyzeWaveform(recentCorrBuffer, sampleRate);
                 if (res.freq > 0 && res.clarity >= 0.72) {
-                    const winCenter = pos + Math.floor(CORR_SIZE / 2);
-                    const centerBias = 1 - Math.min(1, Math.abs(winCenter - midSample) / (availableSamples * 0.5));
+                    const relAmp = globalMaxRms > 0 ? (centerRms / globalMaxRms) : 0;
                     const clipPenalty = res.peak > 0.96 ? 0.35 : 0;
-                    const ampBonus = Math.min(0.25, res.rms * 1.2);
-                    const score = res.clarity + ampBonus + centerBias * 0.12 - clipPenalty;
+                    const score = res.clarity * 0.55 + relAmp * 0.35 + res.stability * 0.15 - clipPenalty;
                     if (score > bestScore) {
                         bestScore = score;
                         bestCenter = winCenter;
                         bestFreq = res.freq;
                     }
                 }
+            }
+
+            // Nếu sóng chỉ mới xuất hiện ở rất sát mép cuối (< 40 ms cuối của 2s), vẫn lấy tâm ngay tại vùng sóng mạnh nhất
+            if (bestScore === -Infinity && globalMaxRms > 0.015) {
+                bestCenter = Math.max(startValid + 256, Math.min(recordIndex - 256, loudestSample));
             }
 
             return { centerSample: bestCenter, freq: bestFreq };
@@ -663,7 +715,7 @@
         });
 
         function drawScaleBadge(uniformStepTimeMs) {
-            const decimals = uniformStepTimeMs < 0.1 ? 4 : (uniformStepTimeMs < 1 ? 3 : 2);
+            const decimals = uniformStepTimeMs < 0.1 ? 4 : (uniformStepTimeMs < 2 ? 3 : 2);
             const msPerDiv = uniformStepTimeMs.toFixed(decimals).replace('.', ',');
             const scaleLabel = `1 ô = ${msPerDiv} ms`;
             canvasCtx.save();
@@ -728,7 +780,7 @@
             const centerX = Math.round(canvas.width / 2) + 0.5;
             const centerY = Math.round(canvas.height / 2) + 0.5;
 
-            // Nhãn số trục thời gian t (ms) chia bước nhảy đều nhau và đồng bộ với tỉ lệ vẽ sóng
+            // Nhãn số trục thời gian t (ms) chia bước nhảy đều nhau (3 chữ số thập phân khi < 2 ms/ô để khít đúng 5 chu kỳ)
             const isSmallScreen = canvas.width < 500;
             canvasCtx.fillStyle = '#000000';
             canvasCtx.font = isSmallScreen ? 'bold 11px Arial' : 'bold 12px Arial';
@@ -736,7 +788,7 @@
             canvasCtx.textBaseline = 'top';
 
             const rawStepTimeMs = (totalTimeOnScreen / 10) * 1000;
-            const timeDecimals = rawStepTimeMs < 0.1 ? 4 : (rawStepTimeMs < 1 ? 3 : 2);
+            const timeDecimals = rawStepTimeMs < 0.1 ? 4 : (rawStepTimeMs < 2 ? 3 : 2);
             const uniformStepTimeMs = Math.max(0.0001, parseFloat(rawStepTimeMs.toFixed(timeDecimals)));
             const alignedTotalTime = (uniformStepTimeMs * 10) / 1000;
 
