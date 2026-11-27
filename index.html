@@ -100,7 +100,6 @@
                 setTimeout(() => {
                     setRecordingState(true);
                     clearTimeout(stopTimer);
-                    clearTimeout(postTriggerTimer);
                     if (currentStream) currentStream.getTracks().forEach(t => t.stop());
                     document.body.innerHTML = `
                         <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; background:#0f172a; color:#f8fafc; font-family:sans-serif; text-align:center; padding:20px;">
@@ -173,28 +172,19 @@
         const canvas = document.getElementById('oscilloscope');
         const canvasCtx = canvas.getContext('2d', { alpha: false });
 
-        // Bộ đệm lưới nền tĩnh
+        // Bộ đệm lưới nền tĩnh để không phải vẽ lại 35 nét lưới/trục mỗi khung hình
         const gridCanvas = document.createElement('canvas');
         const gridCtx = gridCanvas.getContext('2d', { alpha: false });
         
         let audioCtx, scopeWorkletNode, highpassFilter, lowpassFilter, dummyGain, currentStream, audioSource;
         let isPaused = true, isContinuousMode = false, needReset = false;
-        let sampleRate = 48000, recordIndex = 0, anchorSampleIndex = 0;
-        let stopTimer = null, postTriggerTimer = null;
+        let sampleRate = 48000, recordIndex = 0, anchorSampleIndex = 0, stopTimer;
         let recordedData;
         let detectedFrequency = 0, lastCorrelateTime = 0, isUserZoomed = false;
         let totalTimeOnScreen = 5 * (1.0 / 440), currentZoomY = 2.0;
         let targetFPS = 60, lastDrawTime = performance.now();
 
-        // Trạng thái bộ bắt ngưỡng sóng sạch (Auto-Trigger) cho chế độ tự dừng
-        let triggerState = 'idle'; // 'idle' | 'armed' | 'triggered'
-        let cleanFrameCount = 0;
-        let lastCandidateFreq = 0;
-        let triggeredSampleIndex = 0;
-        let lastBestCleanSample = 0;
-        let hasValidLock = false;
-
-        // Bộ đệm tái sử dụng cho autoCorrelate
+        // Bộ đệm tái sử dụng cho phân tích tần số
         const CORR_SIZE = 2048;
         const recentCorrBuffer = new Float32Array(CORR_SIZE);
         const corrValues = new Float32Array(CORR_SIZE);
@@ -209,17 +199,6 @@
             if (scopeWorkletNode) {
                 scopeWorkletNode.port.postMessage({ active: !paused });
             }
-        }
-
-        function resetTriggerState(state = 'idle') {
-            triggerState = state;
-            cleanFrameCount = 0;
-            lastCandidateFreq = 0;
-            triggeredSampleIndex = 0;
-            lastBestCleanSample = 0;
-            hasValidLock = false;
-            clearTimeout(stopTimer);
-            clearTimeout(postTriggerTimer);
         }
 
         document.addEventListener('visibilitychange', () => {
@@ -239,16 +218,10 @@
             speedSelect.style.display = isContinuousMode ? 'block' : 'none';
             if (!isContinuousMode) { targetFPS = 60; speedSelect.value = "fast"; }
             if (!isPaused) {
-                resetTriggerState(isContinuousMode ? 'idle' : 'armed');
-                if (isContinuousMode) {
-                    infoText.textContent = "Khảo sát nguồn âm (Đang thu...)";
-                } else {
-                    infoText.textContent = "Khảo sát tần số: Đang chờ tín hiệu sóng sạch...";
-                    stopTimer = setTimeout(() => {
-                        if (!isPaused && !isContinuousMode && triggerState === 'armed') {
-                            pauseMeasurement(false, true);
-                        }
-                    }, 8000);
+                clearTimeout(stopTimer);
+                infoText.textContent = isContinuousMode ? "Khảo sát nguồn âm (Đang thu...)" : "Khảo sát tần số (Quét Live 2 giây)...";
+                if (!isContinuousMode) {
+                    stopTimer = setTimeout(() => { if (!isPaused) pauseMeasurement(); }, 2000);
                 }
             }
         });
@@ -310,7 +283,7 @@
         }
         window.addEventListener('resize', resizeCanvas);
 
-        // Chế độ zoom giữ nguyên hoàn toàn (chụm/mở 2 ngón tay & cuộn chuột quanh gốc tọa độ)
+        // Chế độ zoom giữ nguyên hoàn toàn
         let startDuration, startZoomY, initialPinchDistX, initialPinchDistY;
         canvas.addEventListener('touchstart', e => {
             if (e.touches.length >= 2) isPinching = true;
@@ -378,7 +351,7 @@
             setTimeout(resizeCanvas, 100);
         });
 
-        // Phân tích tự tương quan chuẩn hóa (trả về tần số cơ bản f, độ sạch sóng clarity và biên độ RMS)
+        // Phân tích tự tương quan chuẩn hóa trong dải 100 Hz - 1500 Hz, tránh bắt nhầm bội chu kỳ 2T, 3T
         function analyzeWaveform(buffer, sampleRate) {
             const SIZE = buffer.length;
             let sumSq = 0, peak = 0;
@@ -389,7 +362,7 @@
                 sumSq += val * val;
             }
             const rms = Math.sqrt(sumSq / SIZE);
-            if (rms < 0.018) return { freq: -1, clarity: 0, rms, peak };
+            if (rms < 0.015) return { freq: -1, clarity: 0, rms, peak };
 
             const minLag = Math.max(1, Math.floor(sampleRate / 1500));
             const maxLag = Math.min(Math.ceil(sampleRate / 95), Math.floor(SIZE / 2));
@@ -421,7 +394,7 @@
             }
             if (maxpos <= 0 || maxval <= 0) return { freq: -1, clarity: 0, rms, peak };
 
-            // Chọn đỉnh tuần hoàn cơ bản đầu tiên đạt >= 88% cực đại để tránh nhảy nhầm sang bội chu kỳ 2T, 3T
+            // Chọn đỉnh tuần hoàn cơ bản đầu tiên đạt >= 88% cực đại để không nhận nhầm chu kỳ gấp đôi/gấp ba
             let bestLag = maxpos;
             const threshold = 0.88 * maxval;
             for (let i = d + 1; i < maxLag; i++) {
@@ -431,7 +404,7 @@
                 }
             }
 
-            // Nội suy parabol quanh đỉnh bestLag để tăng độ chính xác tần số
+            // Nội suy parabol quanh đỉnh bestLag
             let refinedLag = bestLag;
             if (bestLag > d && bestLag < maxLag) {
                 const y0 = corrValues[bestLag - 1];
@@ -472,7 +445,6 @@
                 const vPrev = recordedData[(k - 1) % bufLen];
                 const vCurr = recordedData[k % bufLen];
                 if (vPrev <= 0 && vCurr > 0) {
-                    // Tính biên độ đỉnh - đáy trong phạm vi nửa chu kỳ quanh điểm k để tránh điểm nhiễu nhỏ
                     let localMax = vCurr, localMin = vPrev;
                     const leftBound = Math.max(minValid, k - halfPeriod);
                     const rightBound = Math.min(maxValid, k + halfPeriod);
@@ -492,6 +464,51 @@
             }
 
             return bestIndex !== -1 ? bestIndex : Math.max(minValid, Math.min(maxValid, Math.round(targetSample)));
+        }
+
+        // Sau khi thu xong 2 giây, quét toàn bộ dữ liệu 2 giây để chọn vùng sóng sạch nhất và xác định đúng tần số lấy 5 chu kỳ
+        function extractCleanWindowFromTwoSeconds() {
+            if (!recordedData || recordIndex <= 0) return { centerSample: 0, freq: detectedFrequency };
+            const bufLen = recordedData.length;
+            const availableSamples = Math.min(recordIndex, bufLen);
+            const startValid = recordIndex - availableSamples;
+            const midSample = startValid + Math.floor(availableSamples / 2);
+
+            if (availableSamples < CORR_SIZE) {
+                return { centerSample: midSample, freq: detectedFrequency };
+            }
+
+            // Bỏ qua khoảng 0,15 giây đầu (thường có tiếng gõ âm thoa) nếu dữ liệu đủ dài
+            const marginStart = availableSamples > sampleRate ? Math.floor(sampleRate * 0.15) : 0;
+            const marginEnd = availableSamples > sampleRate ? Math.floor(sampleRate * 0.05) : 0;
+            const scanStart = startValid + marginStart;
+            const scanEnd = recordIndex - CORR_SIZE - marginEnd;
+            const step = 1024;
+
+            let bestScore = -Infinity;
+            let bestCenter = midSample;
+            let bestFreq = detectedFrequency;
+
+            for (let pos = scanStart; pos <= scanEnd; pos += step) {
+                for (let i = 0; i < CORR_SIZE; i++) {
+                    recentCorrBuffer[i] = recordedData[(pos + i) % bufLen];
+                }
+                const res = analyzeWaveform(recentCorrBuffer, sampleRate);
+                if (res.freq > 0 && res.clarity >= 0.72) {
+                    const winCenter = pos + Math.floor(CORR_SIZE / 2);
+                    const centerBias = 1 - Math.min(1, Math.abs(winCenter - midSample) / (availableSamples * 0.5));
+                    const clipPenalty = res.peak > 0.96 ? 0.35 : 0;
+                    const ampBonus = Math.min(0.25, res.rms * 1.2);
+                    const score = res.clarity + ampBonus + centerBias * 0.12 - clipPenalty;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestCenter = winCenter;
+                        bestFreq = res.freq;
+                    }
+                }
+            }
+
+            return { centerSample: bestCenter, freq: bestFreq };
         }
 
         async function initAudio(deviceId = null) {
@@ -552,7 +569,7 @@
                 
                 startButton.textContent = "Đã kết nối"; startButton.disabled = true;
                 pauseButton.disabled = false; resetButton.disabled = false; saveButton.disabled = false;
-                infoText.textContent = "Trạng thái: Sẵn sàng (Bắt ngưỡng sóng sạch)"; infoText.style.color = "#007bff";
+                infoText.textContent = "Trạng thái: Sẵn sàng (Độ trễ thấp)"; infoText.style.color = "#007bff";
 
                 if (!deviceId) {
                     const devices = await navigator.mediaDevices.enumerateDevices();
@@ -575,42 +592,33 @@
             recordIndex = 0; anchorSampleIndex = 0; if (recordedData) recordedData.fill(0); drawFrame(true);
         });
 
-        function pauseMeasurement(forceStop = false, isTimedOut = false) {
-            const wasRunning = !isPaused;
-            const lockedClean = hasValidLock;
-            const savedTriggerSample = triggeredSampleIndex > 0 ? triggeredSampleIndex : lastBestCleanSample;
-
-            setRecordingState(true);
-            clearTimeout(stopTimer);
-            clearTimeout(postTriggerTimer);
-            triggerState = 'idle';
-
-            if (wasRunning && recordedData && recordIndex > 0) {
-                const availableSamples = Math.min(recordIndex, recordedData.length);
+        function pauseMeasurement(forceStop = false) {
+            if (!isPaused && recordedData && recordIndex > 0) {
                 if (!isContinuousMode) {
-                    // Chế độ tự dừng: neo tại vùng sóng sạch đã bắt được và khóa đúng điểm đi qua 0 theo chiều dương
-                    const baseSample = savedTriggerSample > 0
-                        ? savedTriggerSample
-                        : Math.max(0, recordIndex - Math.floor(CORR_SIZE / 2));
-                    anchorSampleIndex = findNearestRisingZeroCrossing(baseSample, detectedFrequency);
+                    const extracted = extractCleanWindowFromTwoSeconds();
+                    if (extracted.freq > 0) {
+                        detectedFrequency = extracted.freq;
+                        isUserZoomed = false;
+                        totalTimeOnScreen = Math.max(0.002, Math.min(5 * (1.0 / detectedFrequency), 2.4));
+                    }
+                    anchorSampleIndex = findNearestRisingZeroCrossing(extracted.centerSample, detectedFrequency);
                 } else {
-                    // Chế độ đo liên tục: đặt tâm ở giữa vùng dữ liệu và căn điểm đi qua 0 gần nhất
+                    const availableSamples = Math.min(recordIndex, recordedData.length);
                     const midSample = recordIndex - Math.floor(availableSamples / 2);
                     anchorSampleIndex = findNearestRisingZeroCrossing(midSample, detectedFrequency);
                 }
             }
-
+            setRecordingState(true);
+            clearTimeout(stopTimer);
             pauseButton.textContent = "2. Đo / Dừng"; pauseButton.style.backgroundColor = "#28a745";
             if (!forceStop) {
                 if (isContinuousMode) {
                     infoText.textContent = "Đã tạm dừng đồ thị";
-                } else if (isTimedOut && !lockedClean) {
-                    infoText.textContent = "Chưa bắt được sóng ổn định - Ấn 'Đo / Dừng' để thử lại";
                 } else if (detectedFrequency > 0) {
                     const freqText = detectedFrequency.toFixed(1).replace('.', ',');
-                    infoText.textContent = `Đã khóa sóng chuẩn (${freqText} Hz) - Ấn 'Đo / Dừng' để đo lại`;
+                    infoText.textContent = `Đã đo xong 2s (f = ${freqText} Hz - 5 chu kỳ) - Ấn 'Đo / Dừng' để đo lại`;
                 } else {
-                    infoText.textContent = "Đã dừng đo - Ấn nút 'Đo / Dừng' để tiếp tục";
+                    infoText.textContent = "Đã đo xong - Ấn nút 'Đo / Dừng' để tiếp tục";
                 }
                 infoText.style.color = "#d93025";
                 if (audioCtx) drawFrame();
@@ -627,31 +635,18 @@
                 if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
                 recordIndex = 0; anchorSampleIndex = 0; recordedData.fill(0); isUserZoomed = false; detectedFrequency = 0;
                 lastCorrelateTime = 0;
-                resetTriggerState(isContinuousMode ? 'idle' : 'armed');
                 setRecordingState(false);
-
                 pauseButton.textContent = "Đang đo..."; pauseButton.style.backgroundColor = "#dc3545";
-                if (isContinuousMode) {
-                    infoText.textContent = "Khảo sát nguồn âm (Đang thu...)";
-                } else {
-                    infoText.textContent = "Khảo sát tần số: Đang chờ tín hiệu sóng sạch...";
-                    // Thời gian chờ tối đa 8 giây nếu chưa phát hiện nguồn âm ổn định
-                    stopTimer = setTimeout(() => {
-                        if (!isPaused && !isContinuousMode && triggerState === 'armed') {
-                            pauseMeasurement(false, true);
-                        }
-                    }, 8000);
-                }
+                infoText.textContent = isContinuousMode ? "Khảo sát nguồn âm (Đang thu...)" : "Khảo sát tần số (Quét Live 2 giây)...";
                 infoText.style.color = "#dc3545";
                 lastDrawTime = performance.now(); draw();
-            } else {
-                pauseMeasurement(false, false);
-            }
+                
+                if (!isContinuousMode) stopTimer = setTimeout(() => { if (!isPaused) pauseMeasurement(); }, 2000);
+            } else pauseMeasurement();
         });
 
         resetButton.addEventListener('click', async () => {
             pauseMeasurement(true);
-            resetTriggerState('idle');
             if (needReset || !currentStream || currentStream.getAudioTracks().length === 0 || currentStream.getAudioTracks()[0].readyState === 'ended') {
                 infoText.textContent = "Đang khởi động lại phần cứng Micro...";
                 await initAudio(micSelect.style.display !== 'none' ? micSelect.value : null);
@@ -710,58 +705,16 @@
         function drawFrame(isReset = false) {
             if (!audioCtx) { canvasCtx.fillStyle = '#e6f7ff'; canvasCtx.fillRect(0, 0, canvas.width, canvas.height); return; }
 
-            const now = Date.now();
-            const correlateInterval = !isContinuousMode ? 45 : 250;
-
-            if (!isPaused && recordIndex > CORR_SIZE && (now - lastCorrelateTime >= correlateInterval)) {
+            if (!isPaused && recordIndex > CORR_SIZE && Date.now() - lastCorrelateTime > 120) {
                 const bufLen = recordedData.length;
                 for (let i = 0; i < CORR_SIZE; i++) {
                     recentCorrBuffer[i] = recordedData[(recordIndex - CORR_SIZE + i) % bufLen];
                 }
                 const analysis = analyzeWaveform(recentCorrBuffer, sampleRate);
-                lastCorrelateTime = now;
-
-                if (isContinuousMode) {
-                    if (analysis.freq > 0 && analysis.clarity >= 0.72) {
-                        detectedFrequency = analysis.freq;
-                    }
-                } else if (triggerState === 'armed') {
-                    // Kiểm tra tiêu chuẩn sóng sạch: đủ biên độ, không bão hòa va chạm, độ tuần hoàn cao (>= 0.82)
-                    const isCleanWave = (
-                        analysis.freq > 0 &&
-                        analysis.rms >= 0.024 &&
-                        analysis.peak < 0.96 &&
-                        analysis.clarity >= 0.82
-                    );
-
-                    if (isCleanWave) {
-                        if (lastCandidateFreq > 0 && Math.abs(analysis.freq - lastCandidateFreq) / analysis.freq < 0.04) {
-                            cleanFrameCount++;
-                        } else {
-                            cleanFrameCount = 1;
-                        }
-                        lastCandidateFreq = analysis.freq;
-                        detectedFrequency = analysis.freq;
-                        lastBestCleanSample = recordIndex - Math.floor(CORR_SIZE / 2);
-
-                        // Xác nhận 2 khung sóng sạch liên tiếp -> kích hoạt khóa pha và tự dừng sau 150 ms
-                        if (cleanFrameCount >= 2) {
-                            triggerState = 'triggered';
-                            hasValidLock = true;
-                            triggeredSampleIndex = lastBestCleanSample;
-                            clearTimeout(stopTimer);
-                            infoText.textContent = "Đã bắt được sóng sạch - Đang khóa pha...";
-                            postTriggerTimer = setTimeout(() => {
-                                if (!isPaused && !isContinuousMode) {
-                                    pauseMeasurement(false, false);
-                                }
-                            }, 150);
-                        }
-                    } else {
-                        cleanFrameCount = 0;
-                        lastCandidateFreq = 0;
-                    }
+                if (analysis.freq > 0 && analysis.clarity >= 0.72) {
+                    detectedFrequency = analysis.freq;
                 }
+                lastCorrelateTime = Date.now();
             }
 
             if (!isUserZoomed) totalTimeOnScreen = Math.max(0.002, Math.min(5 * (1.0 / (detectedFrequency > 0 ? detectedFrequency : 440)), 2.4));
@@ -826,7 +779,6 @@
                 const halfCanvasW = canvas.width / 2;
                 const halfCanvasH = canvas.height / 2;
 
-                // Khi tạm dừng: neo tâm t = 0 tại anchorSampleIndex (đã khóa pha điểm 0) và dàn đều 2 bên
                 const pivotSample = isPaused ? anchorSampleIndex : (recordIndex - samplesNeeded / 2);
                 const startIndex = Math.floor(pivotSample - samplesNeeded / 2);
                 const endIndex = Math.ceil(pivotSample + samplesNeeded / 2);
