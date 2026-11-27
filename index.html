@@ -98,12 +98,12 @@
             if (role === 'student') {
                 const timeLimitMinutes = 30; 
                 setTimeout(() => {
-                    isPaused = true;
+                    setRecordingState(true);
                     clearTimeout(stopTimer);
                     if (currentStream) currentStream.getTracks().forEach(t => t.stop());
                     document.body.innerHTML = `
                         <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; background:#0f172a; color:#f8fafc; font-family:sans-serif; text-align:center; padding:20px;">
-                            <h1 style="color:#ef4444; margin-bottom:15px; font-size: 24px;">⏰ Đã hết thời gian thí nghiệm (30 phút)!</h1>
+                            <h1 style="color:#ef4444; margin-bottom:15px; font-size: 24px;">Đã hết thời gian thí nghiệm (30 phút)!</h1>
                             <p style="font-size:16px; color:#94a3b8; max-width: 400px; line-height:1.5;">Phiên làm việc của em đã kết thúc. Vui lòng liên hệ Giáo viên để nhận mã QR mới nếu cần tiếp tục.</p>
                         </div>
                     `;
@@ -123,13 +123,35 @@
         });
 
         // =================================================================
-        // 2. AUDIOWORKLET MODULE
+        // 2. AUDIOWORKLET MODULE (GOM MẪU 512 ĐỂ GIẢM TẢI IPC, KHÔNG GỬI KHI DỪNG)
         // =================================================================
         const workletCode = `
         class ScopeWorkletProcessor extends AudioWorkletProcessor {
-            process(inputs, outputs, parameters) {
+            constructor() {
+                super();
+                this.active = false;
+                this.chunkSize = 512;
+                this.buffer = new Float32Array(this.chunkSize);
+                this.offset = 0;
+                this.port.onmessage = e => {
+                    if (typeof e.data.active === 'boolean') {
+                        this.active = e.data.active;
+                        this.offset = 0;
+                    }
+                };
+            }
+            process(inputs) {
+                if (!this.active) return true;
                 const inputChannel = inputs[0] && inputs[0][0];
-                if (inputChannel) this.port.postMessage(inputChannel);
+                if (inputChannel) {
+                    for (let i = 0; i < inputChannel.length; i++) {
+                        this.buffer[this.offset++] = inputChannel[i];
+                        if (this.offset >= this.chunkSize) {
+                            this.port.postMessage(this.buffer.slice(0));
+                            this.offset = 0;
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -148,7 +170,11 @@
         const modeSelect = document.getElementById('modeSelect');
         const speedSelect = document.getElementById('speedSelect');
         const canvas = document.getElementById('oscilloscope');
-        const canvasCtx = canvas.getContext('2d');
+        const canvasCtx = canvas.getContext('2d', { alpha: false });
+
+        // Bộ đệm lưới nền tĩnh để không phải vẽ lại 35 nét lưới/trục mỗi khung hình
+        const gridCanvas = document.createElement('canvas');
+        const gridCtx = gridCanvas.getContext('2d', { alpha: false });
         
         let audioCtx, scopeWorkletNode, highpassFilter, lowpassFilter, dummyGain, currentStream, audioSource;
         let isPaused = true, isContinuousMode = false, needReset = false;
@@ -158,16 +184,28 @@
         let totalTimeOnScreen = 5 * (1.0 / 440), currentZoomY = 2.0;
         let targetFPS = 60, lastDrawTime = performance.now();
 
+        // Bộ đệm tái sử dụng cho autoCorrelate để tránh cấp phát bộ nhớ liên tục
+        const CORR_SIZE = 2048;
+        const recentCorrBuffer = new Float32Array(CORR_SIZE);
+        const corrValues = new Float32Array(CORR_SIZE);
+
         // Trạng thái ẩn/hiện nhãn tỉ lệ xích (1 ô = 1,xxxx ms) tại góc trên bên trái
         let showScaleBadge = false;
         let scaleBadgeHitBox = { x: 0, y: 0, w: 175, h: 52 };
         let isPinching = false;
 
+        function setRecordingState(paused) {
+            isPaused = paused;
+            if (scopeWorkletNode) {
+                scopeWorkletNode.port.postMessage({ active: !paused });
+            }
+        }
+
         document.addEventListener('visibilitychange', () => {
             if (document.hidden && !isPaused) {
                 needReset = true;
                 pauseMeasurement(true);
-                infoText.textContent = "⚠️ Bị gián đoạn! Vui lòng bấm 'Làm mới' trước khi đo lại.";
+                infoText.textContent = "Bị gián đoạn! Vui lòng bấm 'Làm mới' trước khi đo lại.";
                 infoText.style.color = "#d93025";
             } else if (!document.hidden && isPaused && swRegistration) {
                 swRegistration.update().catch(() => {});
@@ -188,7 +226,61 @@
             }
         });
 
-        function resizeCanvas() { canvas.width = canvas.clientWidth; canvas.height = canvas.clientHeight; drawFrame(); }
+        function renderStaticGrid() {
+            gridCanvas.width = canvas.width;
+            gridCanvas.height = canvas.height;
+
+            gridCtx.fillStyle = '#e6f7ff';
+            gridCtx.fillRect(0, 0, gridCanvas.width, gridCanvas.height);
+
+            const stepX = gridCanvas.width / 10;
+            const stepY = gridCanvas.height / 8;
+            const centerX = Math.round(gridCanvas.width / 2) + 0.5;
+            const centerY = Math.round(gridCanvas.height / 2) + 0.5;
+
+            gridCtx.strokeStyle = '#b3e0ff';
+            gridCtx.lineWidth = 1;
+            gridCtx.beginPath();
+            for (let i = 0; i <= 10; i++) {
+                const gx = Math.round(i * stepX) + 0.5;
+                gridCtx.moveTo(gx, 0);
+                gridCtx.lineTo(gx, gridCanvas.height);
+            }
+            for (let i = 0; i <= 8; i++) {
+                const gy = Math.round(i * stepY) + 0.5;
+                gridCtx.moveTo(0, gy);
+                gridCtx.lineTo(gridCanvas.width, gy);
+            }
+            gridCtx.stroke();
+
+            gridCtx.lineWidth = 2;
+            gridCtx.strokeStyle = '#000000';
+            gridCtx.beginPath();
+            gridCtx.moveTo(0, centerY);
+            gridCtx.lineTo(gridCanvas.width, centerY);
+            gridCtx.moveTo(centerX, 0);
+            gridCtx.lineTo(centerX, gridCanvas.height);
+            for (let i = 1; i < 10; i++) {
+                if (i === 5) continue;
+                const gx = Math.round(i * stepX) + 0.5;
+                gridCtx.moveTo(gx, centerY - 5);
+                gridCtx.lineTo(gx, centerY + 5);
+            }
+            for (let i = 1; i < 8; i++) {
+                if (i === 4) continue;
+                const gy = Math.round(i * stepY) + 0.5;
+                gridCtx.moveTo(centerX - 5, gy);
+                gridCtx.lineTo(centerX + 5, gy);
+            }
+            gridCtx.stroke();
+        }
+
+        function resizeCanvas() {
+            canvas.width = canvas.clientWidth;
+            canvas.height = canvas.clientHeight;
+            renderStaticGrid();
+            drawFrame();
+        }
         window.addEventListener('resize', resizeCanvas);
 
         let startDuration, startZoomY, initialPinchDistX, initialPinchDistY;
@@ -258,27 +350,44 @@
             setTimeout(resizeCanvas, 100);
         });
 
+        // Tối ưu tính tự tương quan chỉ trong dải 100 Hz - 1500 Hz để không gây giật khung hình
         function autoCorrelate(buffer, sampleRate) {
-            let SIZE = buffer.length, sumSq = 0;
+            const SIZE = buffer.length;
+            let sumSq = 0;
             for (let i = 0; i < SIZE; i++) sumSq += buffer[i] * buffer[i];
             if (Math.sqrt(sumSq / SIZE) < 0.02) return -1;
-            
-            let c = new Array(SIZE).fill(0);
-            for (let i = 0; i < SIZE / 2; i++)
-                for (let j = 0; j < SIZE - i; j++) c[i] += buffer[j] * buffer[j + i];
-            
-            let d = 0; while (c[d] > c[d + 1] && d < SIZE / 2) d++;
+
+            const minLag = Math.max(1, Math.floor(sampleRate / 1500));
+            const maxLag = Math.min(Math.ceil(sampleRate / 95), Math.floor(SIZE / 2));
+            const compareLen = SIZE - maxLag;
+
+            for (let i = 0; i <= maxLag; i++) {
+                let sum = 0;
+                for (let j = 0; j < compareLen; j++) {
+                    sum += buffer[j] * buffer[j + i];
+                }
+                corrValues[i] = sum;
+            }
+
+            let d = minLag;
+            while (d < maxLag && corrValues[d] > corrValues[d + 1]) d++;
+
             let maxval = -1, maxpos = -1;
-            for (let i = d; i < SIZE / 2; i++) if (c[i] > maxval) { maxval = c[i]; maxpos = i; }
-            
+            for (let i = d; i <= maxLag; i++) {
+                if (corrValues[i] > maxval) {
+                    maxval = corrValues[i];
+                    maxpos = i;
+                }
+            }
+
             if (maxpos <= 0) return -1;
-            let freq = sampleRate / maxpos;
+            const freq = sampleRate / maxpos;
             return (freq >= 100 && freq <= 1500) ? freq : -1;
         }
 
         async function initAudio(deviceId = null) {
             if (!audioCtx) {
-                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
                 sampleRate = audioCtx.sampleRate;
                 recordedData = new Float32Array(sampleRate * 3); 
                 
@@ -288,7 +397,10 @@
                 scopeWorkletNode.port.onmessage = e => {
                     if (!isPaused && recordedData) {
                         const inputData = e.data;
-                        for (let i = 0; i < inputData.length; i++) recordedData[recordIndex++ % recordedData.length] = inputData[i];
+                        const len = recordedData.length;
+                        for (let i = 0; i < inputData.length; i++) {
+                            recordedData[recordIndex++ % len] = inputData[i];
+                        }
                     }
                 };
 
@@ -302,14 +414,22 @@
                 if (currentStream) currentStream.getTracks().forEach(t => t.stop());
                 if (audioSource) audioSource.disconnect();
 
-                currentStream = await navigator.mediaDevices.getUserMedia({ audio: deviceId ? { deviceId: { exact: deviceId } } : true });
+                // Tắt bộ lọc khử ồn/triệt vọng thoại mặc định của trình duyệt để không bị trễ và không bóp méo sóng âm thuần
+                const audioConstraints = {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false
+                };
+                if (deviceId) audioConstraints.deviceId = { exact: deviceId };
+
+                currentStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
                 const audioTrack = currentStream.getAudioTracks()[0];
                 if (audioTrack) {
                     audioTrack.onended = () => {
                         if (!isPaused) {
                             needReset = true;
                             pauseMeasurement(true);
-                            infoText.textContent = "⚠️ Micro bị ngắt kết nối! Vui lòng bấm 'Làm mới' trước khi đo lại.";
+                            infoText.textContent = "Micro bị ngắt kết nối! Vui lòng bấm 'Làm mới' trước khi đo lại.";
                             infoText.style.color = "#d93025";
                         }
                     };
@@ -318,11 +438,13 @@
                 audioSource.connect(highpassFilter);
                 if (audioCtx.state === 'suspended') await audioCtx.resume();
 
-                isPaused = true; resizeCanvas(); drawFrame(true);
+                setRecordingState(true);
+                resizeCanvas();
+                drawFrame(true);
                 
                 startButton.textContent = "Đã kết nối"; startButton.disabled = true;
                 pauseButton.disabled = false; resetButton.disabled = false; saveButton.disabled = false;
-                infoText.textContent = "Trạng thái: Sẵn sàng (AudioWorklet Đang chạy)"; infoText.style.color = "#007bff";
+                infoText.textContent = "Trạng thái: Sẵn sàng (Độ trễ thấp)"; infoText.style.color = "#007bff";
 
                 if (!deviceId) {
                     const devices = await navigator.mediaDevices.enumerateDevices();
@@ -347,11 +469,10 @@
 
         function pauseMeasurement(forceStop = false) {
             if (!isPaused && recordedData) {
-                // Neo cố định gốc tọa độ t = 0 tại trung điểm vùng dữ liệu đã thu để khi phóng to/thu nhỏ trục giữ nguyên, sóng dàn đều 2 bên
                 const availableSamples = Math.min(recordIndex, recordedData.length);
                 anchorSampleIndex = recordIndex - Math.floor(availableSamples / 2);
             }
-            isPaused = true;
+            setRecordingState(true);
             clearTimeout(stopTimer);
             pauseButton.textContent = "2. Đo / Dừng"; pauseButton.style.backgroundColor = "#28a745";
             if (!forceStop) {
@@ -369,7 +490,8 @@
 
             if (isPaused) {
                 if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
-                isPaused = false; recordIndex = 0; anchorSampleIndex = 0; recordedData.fill(0); isUserZoomed = false; detectedFrequency = 0;
+                recordIndex = 0; anchorSampleIndex = 0; recordedData.fill(0); isUserZoomed = false; detectedFrequency = 0;
+                setRecordingState(false);
                 pauseButton.textContent = "Đang đo..."; pauseButton.style.backgroundColor = "#dc3545";
                 infoText.textContent = isContinuousMode ? "Khảo sát nguồn âm (Đang thu...)" : "Khảo sát tần số (Quét Live)...";
                 infoText.style.color = "#dc3545";
@@ -439,61 +561,26 @@
         function drawFrame(isReset = false) {
             if (!audioCtx) { canvasCtx.fillStyle = '#e6f7ff'; canvasCtx.fillRect(0, 0, canvas.width, canvas.height); return; }
 
-            if (!isPaused && recordIndex > 2048 && Date.now() - lastCorrelateTime > 300) {
-                let recentData = new Float32Array(2048);
-                for(let i=0; i<2048; i++) recentData[i] = recordedData[(recordIndex - 2048 + i) % recordedData.length];
-                let freq = autoCorrelate(recentData, sampleRate);
+            if (!isPaused && recordIndex > CORR_SIZE && Date.now() - lastCorrelateTime > 300) {
+                const bufLen = recordedData.length;
+                for (let i = 0; i < CORR_SIZE; i++) {
+                    recentCorrBuffer[i] = recordedData[(recordIndex - CORR_SIZE + i) % bufLen];
+                }
+                const freq = autoCorrelate(recentCorrBuffer, sampleRate);
                 if (freq > 0) detectedFrequency = freq;
                 lastCorrelateTime = Date.now();
             }
 
             if (!isUserZoomed) totalTimeOnScreen = Math.max(0.002, Math.min(5 * (1.0 / (detectedFrequency > 0 ? detectedFrequency : 440)), 2.4));
 
-            canvasCtx.fillStyle = '#e6f7ff';
-            canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
+            // Dán nhanh lưới nền tĩnh đã dựng sẵn
+            if (gridCanvas.width !== canvas.width || gridCanvas.height !== canvas.height) renderStaticGrid();
+            canvasCtx.drawImage(gridCanvas, 0, 0);
 
             const stepX = canvas.width / 10;
             const stepY = canvas.height / 8;
             const centerX = Math.round(canvas.width / 2) + 0.5;
             const centerY = Math.round(canvas.height / 2) + 0.5;
-
-            // Lưới tọa độ 10x8 cố định trên màn hình
-            canvasCtx.strokeStyle = '#b3e0ff';
-            canvasCtx.lineWidth = 1;
-            canvasCtx.beginPath();
-            for (let i = 0; i <= 10; i++) {
-                const gx = Math.round(i * stepX) + 0.5;
-                canvasCtx.moveTo(gx, 0);
-                canvasCtx.lineTo(gx, canvas.height);
-            }
-            for (let i = 0; i <= 8; i++) {
-                const gy = Math.round(i * stepY) + 0.5;
-                canvasCtx.moveTo(0, gy);
-                canvasCtx.lineTo(canvas.width, gy);
-            }
-            canvasCtx.stroke();
-
-            // Hai trục tọa độ chính và vạch chia đối xứng giữ nguyên vị trí khi phóng to/thu nhỏ
-            canvasCtx.lineWidth = 2;
-            canvasCtx.strokeStyle = '#000000';
-            canvasCtx.beginPath();
-            canvasCtx.moveTo(0, centerY);
-            canvasCtx.lineTo(canvas.width, centerY);
-            canvasCtx.moveTo(centerX, 0);
-            canvasCtx.lineTo(centerX, canvas.height);
-            for (let i = 1; i < 10; i++) {
-                if (i === 5) continue;
-                const gx = Math.round(i * stepX) + 0.5;
-                canvasCtx.moveTo(gx, centerY - 5);
-                canvasCtx.lineTo(gx, centerY + 5);
-            }
-            for (let i = 1; i < 8; i++) {
-                if (i === 4) continue;
-                const gy = Math.round(i * stepY) + 0.5;
-                canvasCtx.moveTo(centerX - 5, gy);
-                canvasCtx.lineTo(centerX + 5, gy);
-            }
-            canvasCtx.stroke();
 
             // Nhãn số trục thời gian t (ms) chia bước nhảy đều nhau và đồng bộ với tỉ lệ vẽ sóng
             const isSmallScreen = canvas.width < 500;
@@ -541,11 +628,11 @@
 
                 const samplesNeeded = Math.max(10, Math.floor(alignedTotalTime * sampleRate));
                 const step = Math.max(1, Math.floor(samplesNeeded / (canvas.width * 2)));
-                const minValidIndex = Math.max(0, recordIndex - recordedData.length);
+                const bufLen = recordedData.length;
+                const minValidIndex = Math.max(0, recordIndex - bufLen);
                 const halfCanvasW = canvas.width / 2;
                 const halfCanvasH = canvas.height / 2;
 
-                // Khi đang đo: mép phải là recordIndex; khi tạm dừng: neo tâm t = 0 tại anchorSampleIndex và dàn đều 2 bên
                 const pivotSample = isPaused ? anchorSampleIndex : (recordIndex - samplesNeeded / 2);
                 const startIndex = Math.floor(pivotSample - samplesNeeded / 2);
                 const endIndex = Math.ceil(pivotSample + samplesNeeded / 2);
@@ -557,37 +644,44 @@
                     const x = ((i - pivotSample) / samplesNeeded) * canvas.width + halfCanvasW;
                     if (x < -2 || x > canvas.width + 2) continue;
 
-                    let v = recordedData[i % recordedData.length];
+                    const v = recordedData[i % bufLen];
                     if (step > 2) {
                         let maxV = v, minV = v;
-                        for (let j = 1; j < step; j++) {
-                            if (i + j >= minValidIndex && i + j < recordIndex) {
-                                let tv = recordedData[(i + j) % recordedData.length];
-                                if (tv > maxV) maxV = tv;
-                                if (tv < minV) minV = tv;
-                            }
+                        const maxJ = Math.min(step, recordIndex - i);
+                        for (let j = 1; j < maxJ; j++) {
+                            const tv = recordedData[(i + j) % bufLen];
+                            if (tv > maxV) maxV = tv;
+                            if (tv < minV) minV = tv;
                         }
-                        let yMin = (-minV) * alignedZoomY * halfCanvasH + halfCanvasH;
-                        let yMax = (-maxV) * alignedZoomY * halfCanvasH + halfCanvasH;
+                        const yMin = (-minV) * alignedZoomY * halfCanvasH + halfCanvasH;
+                        const yMax = (-maxV) * alignedZoomY * halfCanvasH + halfCanvasH;
                         if (!hasMoved) { canvasCtx.moveTo(x, yMin); hasMoved = true; } else canvasCtx.lineTo(x, yMin);
                         canvasCtx.lineTo(x, yMax);
                     } else {
-                        let y = (-v) * alignedZoomY * halfCanvasH + halfCanvasH;
+                        const y = (-v) * alignedZoomY * halfCanvasH + halfCanvasH;
                         if (!hasMoved) { canvasCtx.moveTo(x, y); hasMoved = true; } else canvasCtx.lineTo(x, y);
                     }
                 }
                 canvasCtx.stroke(); canvasCtx.restore();
             }
 
-            // Hiển thị thông số 1 ô = 1,xxxx ms ở góc trên bên trái khi người dùng chạm vào
             drawScaleBadge(uniformStepTimeMs);
         }
 
         function draw(timestamp) {
-            if (isPaused) return; requestAnimationFrame(draw);
+            if (isPaused) return;
+            requestAnimationFrame(draw);
+            if (targetFPS >= 60) {
+                drawFrame();
+                return;
+            }
             if (!timestamp) timestamp = performance.now();
-            let elapsed = timestamp - lastDrawTime, interval = 1000 / targetFPS;
-            if (elapsed > interval) { lastDrawTime = timestamp - (elapsed % interval); drawFrame(); }
+            const elapsed = timestamp - lastDrawTime;
+            const interval = 1000 / targetFPS;
+            if (elapsed >= interval) {
+                lastDrawTime = timestamp - (elapsed % interval);
+                drawFrame();
+            }
         }
 
         // =================================================================
