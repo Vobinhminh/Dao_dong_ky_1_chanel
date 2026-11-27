@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dao-dong-ky-auto-cache-v1';
+const CACHE_NAME = 'dao-dong-ky-auto-cache-v2';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
